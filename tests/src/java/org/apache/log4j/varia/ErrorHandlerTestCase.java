@@ -17,7 +17,9 @@
 
 package org.apache.log4j.varia;
 
+import junit.framework.Test;
 import junit.framework.TestCase;
+import junit.framework.TestSuite;
 import org.apache.log4j.Appender;
 import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
@@ -51,6 +53,18 @@ public class ErrorHandlerTestCase extends TestCase {
 
   public ErrorHandlerTestCase(String name) {
     super(name);
+  }
+
+  /**
+   * Run test1 before test2: test2 compares output/temp, which only test1's
+   * FallbackErrorHandler writes. JDK 7+ reflection does not return methods in
+   * declaration order, so pin the order the suite relied on under JDK 1.4-6.
+   */
+  public static Test suite() {
+    TestSuite suite = new TestSuite();
+    suite.addTest(new ErrorHandlerTestCase("test1"));
+    suite.addTest(new ErrorHandlerTestCase("test2"));
+    return suite;
   }
 
   public void setUp() {

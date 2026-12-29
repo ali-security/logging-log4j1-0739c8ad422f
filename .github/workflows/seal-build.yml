@@ -1,0 +1,98 @@
+name: seal-build
+
+# log4j 1.2.17 ships no CI of its own. This workflow replays the project's own
+# Maven build (pom.xml): `mvn verify` compiles for -source/-target 1.4, packages
+# the OSGi bundle jar, and in the `test` phase runs the upstream Ant suite
+# (tests/build.xml target `runAll`) through the maven-antrun-plugin `runAll`
+# execution. JDK 7 + Maven 3 is the toolchain the previous seal of this version
+# was built and tested with (maven:3-jdk-7).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated tests/build.xml targets (e.g. 'Core SocketServer'); empty runs the full runAll suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_IMAGE: maven:3-jdk-7
+      ANT_VERSION: 1.9.16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-jdk7-
+
+      - name: Cache Ant distribution
+        id: ant-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/ant
+          key: ant-${{ env.ANT_VERSION }}
+
+      - name: Download Ant (used only for a scoped test-filter run)
+        if: steps.ant-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ant
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" \
+            | tar -xz -C ~/ant --strip-components=1
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          mkdir -p ~/.m2/repository
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            SCRIPT='set -e
+              mvn -B -Dmaven.site.skip=true -Dhttps.protocols=TLSv1.2 clean process-test-classes
+              /opt/ant/bin/ant -f tests/build.xml -Dm2_repo=/root/.m2/repository \
+                -Dlog4j.jar=/src/target/classes -Dproject.lib.home=/src/target ${{ inputs.test-filter }}
+              mvn -B -Dhttps.protocols=TLSv1.2 org.apache.felix:maven-bundle-plugin:2.1.0:bundle'
+          else
+            SCRIPT='mvn -B -Dmaven.site.skip=true -Dhttps.protocols=TLSv1.2 clean verify'
+          fi
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src -w /src \
+            -v "$HOME/.m2":/root/.m2 \
+            -v "$HOME/ant":/opt/ant \
+            "$MAVEN_IMAGE" bash -c "java -version && mvn -version && $SCRIPT" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" "$HOME/.m2"
+
+      - name: Test summary
+        if: always()
+        run: |
+          # Ant's <junit printsummary="yes"> prints "Running <suite>" followed by
+          # "Tests run: N, Failures: F, Errors: E"; total them here.
+          awk '
+            /\[junit\] Running / { suite=$NF; want=1; next }
+            want && /\[junit\] Tests run:/ {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, p, /, /)
+              t=p[1]; f=p[2]; e=p[3]
+              sub(/Failures: /, "", f); sub(/Errors: /, "", e)
+              printf "SUITE %-60s tests=%d failures=%d errors=%d\n", suite, t, f, e
+              T+=t; F+=f; E+=e; S++; want=0
+            }
+            END {
+              printf "TEST SUMMARY: %d suites, %d tests run, %d passed, %d failures, %d errors, 0 skipped\n", S, T, T-F-E, F, E
+              if (S == 0 || F > 0 || E > 0) exit 1
+            }' "$RUNNER_TEMP/build.log"
+          if [ -z "${{ inputs.test-filter }}" ]; then
+            echo "Skip report: JUnit 3.8 has no skip mechanism; no test inside the runAll suite was skipped."
+            echo "Not part of upstream runAll (tests/build.xml): DRFA RFA ERFA Syslog Socket NTEventLogAppender (NTEventLogAppender is Windows-only: if=is-windows, needs the native DLL and the Windows event log)."
+          fi
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
